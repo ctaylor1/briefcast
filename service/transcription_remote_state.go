@@ -326,10 +326,16 @@ func (l *remoteLease) renew() error {
 	l.lock.Date = now
 	return nil
 }
+
+// release frees the lease. A failed release is retried: a lock left held stops
+// transcription until the lease expires. A lease another run took over matches
+// no row, which is not an error.
 func (l *remoteLease) release() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	db.DB.Model(&db.JobLock{}).Where("id = ? AND date = ? AND duration = ?", l.lock.ID, l.lock.Date, l.lock.Duration).Updates(map[string]any{"date": time.Time{}, "duration": 0})
+	_ = db.ReleaseJobLock(l.lock.ID, func() error {
+		return db.DB.Model(&db.JobLock{}).Where("id = ? AND date = ? AND duration = ?", l.lock.ID, l.lock.Date, l.lock.Duration).Updates(map[string]any{"date": time.Time{}, "duration": 0}).Error
+	})
 }
 
 func (l *remoteLease) update(item *db.PodcastItem, updates map[string]any, receipt bool) error {

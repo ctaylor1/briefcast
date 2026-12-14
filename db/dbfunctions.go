@@ -905,14 +905,46 @@ func TryLock(name string, duration int) (*JobLock, bool, error) {
 	return current, current != nil && current.IsLocked(), nil
 }
 
-// UnlockByID releases a specific lock row.
+// lockReleaseRetryDelays are the pauses between attempts to release a job lock.
+// A lock left held blocks its job until the lease runs out (two hours for the
+// feed refresh), and a scheduled backup can hold the database for about two
+// minutes, so the attempts span longer than that.
+var lockReleaseRetryDelays = []time.Duration{
+	time.Second, 2 * time.Second, 5 * time.Second, 10 * time.Second,
+	20 * time.Second, 30 * time.Second, 30 * time.Second, 60 * time.Second,
+}
+
+// ReleaseJobLock runs release until it succeeds, pausing between attempts as
+// lockReleaseRetryDelays says. If every attempt fails it logs and returns the
+// last error, and the lock stays held until its lease expires.
+func ReleaseJobLock(lockID string, release func() error) error {
+	err := release()
+	if err == nil {
+		return nil
+	}
+	logging.Sugar().Warnw("job_lock_release_retrying", "lock_id", lockID, "error", err)
+	for attempt, delay := range lockReleaseRetryDelays {
+		time.Sleep(delay)
+		if err = release(); err == nil {
+			logging.Sugar().Infow("job_lock_released_after_retry", "lock_id", lockID, "attempts", attempt+2)
+			return nil
+		}
+	}
+	logging.Sugar().Errorw("job_lock_release_failed", "lock_id", lockID, "attempts", len(lockReleaseRetryDelays)+1, "error", err)
+	return err
+}
+
+// UnlockByID releases a specific lock row, retrying a failed release (see
+// ReleaseJobLock).
 func UnlockByID(id string) {
 	if id == "" {
 		return
 	}
-	DB.Model(&JobLock{}).Where("id = ?", id).Updates(map[string]interface{}{
-		"duration": 0,
-		"date":     time.Time{},
+	_ = ReleaseJobLock(id, func() error {
+		return DB.Model(&JobLock{}).Where("id = ?", id).Updates(map[string]interface{}{
+			"duration": 0,
+			"date":     time.Time{},
+		}).Error
 	})
 }
 
