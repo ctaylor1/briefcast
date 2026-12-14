@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ctaylor1/briefcast/internal/logging"
@@ -714,27 +715,72 @@ func DeleteShowNoteLinksByPodcastItemID(podcastItemID string) error {
 	return result.Error
 }
 
-// UpdateSettings handles the corresponding operation.
-func UpdateSettings(setting *Setting) error {
-	tx := DB.Save(&setting)
-	return tx.Error
+// ErrSettingsNotLoaded reports a save of settings that were not read from the
+// database, such as the fallback GetOrCreateSetting returns when a read fails.
+// Saving them would insert a second settings row.
+var ErrSettingsNotLoaded = errors.New("settings were not loaded from the database; not saving them")
+
+// lastGoodSetting holds the newest settings this process read or saved. When a
+// read fails, GetOrCreateSetting returns a copy, so a moment of lock contention
+// does not turn the user's settings (summaries, retention) into defaults.
+var lastGoodSetting atomic.Pointer[Setting]
+
+func rememberSetting(setting *Setting) {
+	snapshot := *setting
+	lastGoodSetting.Store(&snapshot)
 }
 
-// GetOrCreateSetting handles the corresponding operation.
+func defaultSetting() Setting {
+	return Setting{
+		RetentionKeepAll:          true,
+		RetentionDeleteOnlyPlayed: true,
+		InitialDownloadMode:       "count",
+		ObsidianVault:             DefaultObsidianVault,
+		ObsidianFolder:            DefaultObsidianFolder,
+	}
+}
+
+// UpdateSettings saves the whole settings row. Settings without an ID were not
+// read from the database, so it refuses them instead of inserting a new row.
+func UpdateSettings(setting *Setting) error {
+	if setting == nil || setting.ID == "" {
+		return ErrSettingsNotLoaded
+	}
+	tx := DB.Save(&setting)
+	if tx.Error != nil {
+		return tx.Error
+	}
+	rememberSetting(setting)
+	return nil
+}
+
+// GetOrCreateSetting returns the settings row, creating it with defaults when
+// the table is empty.
+//
+// Only "no row" creates one. Any other read error, such as "database is
+// locked", writes nothing: it returns the last settings this process read or
+// saved, or unsaved defaults with no ID before the first read. It used to
+// insert a default row here. That row could sort ahead of the real one, so
+// every setting was reset and summaries stopped.
 func GetOrCreateSetting() *Setting {
 	var setting Setting
 	result := DB.First(&setting)
 	if errors.Is(result.Error, gorm.ErrRecordNotFound) {
-		setting = Setting{
-			RetentionKeepAll:          true,
-			RetentionDeleteOnlyPlayed: true,
-			InitialDownloadMode:       "count",
-			ObsidianVault:             DefaultObsidianVault,
-			ObsidianFolder:            DefaultObsidianFolder,
-		}
+		setting = defaultSetting()
 		DB.Save(&setting)
-		DB.First(&setting)
+		if DB.First(&setting).Error == nil {
+			rememberSetting(&setting)
+		}
 		return &setting
+	}
+	if result.Error != nil {
+		logging.Sugar().Warnw("settings_read_failed", "error", result.Error)
+		if cached := lastGoodSetting.Load(); cached != nil {
+			fallback := *cached
+			return &fallback
+		}
+		fallback := defaultSetting()
+		return &fallback
 	}
 	if !setting.RetentionKeepAll && setting.RetentionKeepLatest == 0 && setting.RetentionDeleteAfterDays == 0 && !setting.RetentionDeleteOnlyPlayed {
 		setting.RetentionKeepAll = true
@@ -753,6 +799,7 @@ func GetOrCreateSetting() *Setting {
 		setting.ObsidianVault = DefaultObsidianVault
 		DB.Save(&setting)
 	}
+	rememberSetting(&setting)
 	return &setting
 }
 
